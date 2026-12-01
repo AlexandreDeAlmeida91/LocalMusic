@@ -12,7 +12,8 @@ const swift=`import Foundation
  }
  final class Queue {
  var currentIndex=0; var items=[1]
- func next(wrap:Bool) {}
+ var hasNext=false
+ func next(wrap:Bool) -> Bool { wrap || hasNext }
  }
  final class Subject {
  let engine=Engine(); let queue=Queue(); var repeatMode=RepeatMode.track
@@ -36,7 +37,8 @@ const swift=`import Foundation
  let stopped=Subject(); stopped.playWhenReady=false; stopped.handleItemDidPlayToEnd()
  precondition(stopped.engine.pending==nil)
  let all=Subject(); all.repeatMode = .queue; all.handleItemDidPlayToEnd(); precondition(all.loads==1)
+ let shuffled=Subject(); shuffled.repeatMode = .off; shuffled.queue.hasNext=true; shuffled.handleItemDidPlayToEnd(); precondition(shuffled.loads==1 && shuffled.deactivations==0)
  let off=Subject(); off.repeatMode = .off; off.handleItemDidPlayToEnd(); precondition(off.deactivations==1)
- print("Native repeat sequencing: 7 checks passed")
+ print("Native repeat sequencing: 8 checks passed")
 `;
 fs.writeFileSync('/tmp/peak-repeat-test.swift',swift);
