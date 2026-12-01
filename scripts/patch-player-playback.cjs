@@ -1,6 +1,7 @@
 const fs=require('node:fs'),path=require('node:path');
 function replaceOnce(source,before,after){if(source.includes(after))return source;if(source.split(before).length!==2)throw Error('RNTP playback source changed: review patch before building.');return source.replace(before,after);}
 function patch(source){
+ source=source.replace('[UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification]', '[UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification]');
  source=replaceOnce(source,'  private var artworkToken = 0',`  private var artworkToken = 0
   // Peak Music: invalidate delayed repeat completions after user actions.
   private var peakPlaybackGeneration = 0
@@ -62,6 +63,7 @@ function patch(source){
       try? session.setCategory(.playback, mode: .default)
     }
     try? session.setActive(true)`);
+ source=replaceOnce(source,'[UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification]', '[UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification]');
  return source;
 }
 if(require.main===module){const root=path.resolve(__dirname,'..'),pkg=require(path.join(root,'node_modules/@rntp/player/package.json'));if(pkg.version!=='5.9.2')throw Error('Review playback patch for RNTP '+pkg.version);const file=path.join(root,'node_modules/@rntp/player/ios/player/AudioPlayer.swift');fs.writeFileSync(file,patch(fs.readFileSync(file,'utf8')));console.log('Peak Music: native repeat and Now Playing recovery applied.');}

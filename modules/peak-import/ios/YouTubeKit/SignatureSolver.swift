@@ -115,7 +115,7 @@ class SignatureSolver {
         // Call the global `jsc` function defined by yt-ejs
         ctx.setObject(json, forKeyedSubscript: "swiftInput" as NSString)
         let js = "JSON.stringify(jsc(JSON.parse(swiftInput)))"
-        guard let result = ctx.evaluateScript(js) else {
+        guard let result = ctx.evaluateScript(js), result.isString else {
             throw SignatureSolverError.evaluationFailed
         }
         
@@ -130,7 +130,7 @@ class SignatureSolver {
         do {
             return try decoder.decode(Response.self, from: data)
         } catch {
-            os_log("JSC output was: %{public}@", log: Self.log, type: .error, out)
+            os_log("Unexpected solver response format", log: Self.log, type: .error)
             throw SignatureSolverError.jsonDecodingFailed(error)
         }
     }
@@ -153,6 +153,9 @@ class SignatureSolver {
             Request(type: .n, challenges: request.nInputs),
             Request(type: .sig, challenges: request.sigInputs)
         ]
+
+        .filter { !$0.challenges.isEmpty }
+        if requests.isEmpty { return SolveResponse(nMap: [:], sigMap: [:]) }
 
         let input = Input(
             type: .player,

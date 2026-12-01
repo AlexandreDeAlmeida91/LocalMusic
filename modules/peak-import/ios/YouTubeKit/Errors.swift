@@ -76,8 +76,8 @@ extension SignatureSolverError: LocalizedError {
         case .encodingFailed:
             return NSLocalizedString("Failed to encode output as UTF-8", comment: "")
 
-        case .jsonDecodingFailed(let underlyingError):
-            return NSLocalizedString("Failed to decode JSON response: \(underlyingError.localizedDescription)", comment: "")
+        case .jsonDecodingFailed:
+            return NSLocalizedString("Le lecteur YouTube a renvoyé un format de flux non reconnu.", comment: "")
 
         case .solverError(let requestType, let message):
             return NSLocalizedString("Signature solver error for \(requestType): \(message)", comment: "")

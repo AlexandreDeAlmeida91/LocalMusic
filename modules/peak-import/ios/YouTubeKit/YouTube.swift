@@ -243,22 +243,32 @@ public class YouTube {
                     
                     var streams = [Stream]()
                     var existingURLs = Set<URL>()
+                    var extractionError: Error?
                     
                     func process(streamingData: InnerTube.StreamingData, videoInfo: InnerTube.VideoInfo) async throws {
                         
                         var streamManifest = Extraction.applyDescrambler(streamData: streamingData)
                         
-                        do {
-                            try await Extraction.applySignature(streamManifest: &streamManifest, videoInfo: videoInfo, js: js)
-                        } catch {
-                            // to force an update to the js file, we clear the cache and retry
-                            _js = nil
-                            _jsURL = nil
-                            YouTube.__js = nil
-                            YouTube.__jsURL = nil
-                            try await Extraction.applySignature(streamManifest: &streamManifest, videoInfo: videoInfo, js: js)
+                        // Direct URLs do not require the player script. Preserve them even
+                        // when an unrelated format or a later client cannot be processed.
+                        let direct = streamManifest.filter { format in
+                            guard format.s == nil, let raw = format.url,
+                                  let url = URLComponents(string: raw), url.scheme == "https" else { return false }
+                            return !(url.queryItems ?? []).contains { $0.name == "n" }
                         }
-                        
+                        let directURLs = Set(direct.compactMap { $0.url })
+                        streamManifest.removeAll { $0.s == nil && directURLs.contains($0.url ?? "") }
+                        if !streamManifest.isEmpty {
+                            do {
+                                try await Extraction.applySignature(streamManifest: &streamManifest, videoInfo: videoInfo, js: js)
+                            } catch {
+                                if Task.isCancelled { throw CancellationError() }
+                                extractionError = error
+                                streamManifest.removeAll()
+                            }
+                        }
+                        streamManifest.append(contentsOf: direct)
+
                         // filter out dubbed audio tracks
                         streamManifest = Extraction.filterOutDubbedAudio(streamManifest: streamManifest)
                         
@@ -287,6 +297,7 @@ public class YouTube {
                         }
                     }
                     
+                    if streams.isEmpty, let extractionError { throw extractionError }
                     return streams
 #endif
                     
