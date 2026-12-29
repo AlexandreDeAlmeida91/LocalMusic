@@ -399,7 +399,7 @@ export async function loadLibrary() {
     migrated ||
     sorted.length !== storedSongs.length
   ) {
-    await saveLibrary(sorted);
+    await saveLibrary(sorted, []);
   }
 
   // Existing installations also release tracked originals after loading.
@@ -407,7 +407,7 @@ export async function loadLibrary() {
   return sorted;
 }
 
-export async function saveLibrary(songs) {
+export async function saveLibrary(songs, cleanupCandidates = songs) {
   await ensureStorage();
 
   await writeJsonAtomic(
@@ -415,7 +415,7 @@ export async function saveLibrary(songs) {
     songs.map(toStoredSong)
   );
   // Delete only after the corrected path has been committed successfully.
-  await cleanupNormalizedOriginals(songs);
+  if (cleanupCandidates.length) await cleanupNormalizedOriginals(songs, cleanupCandidates);
 }
 
 export async function pickAndImportSongs() {
@@ -546,6 +546,7 @@ export async function commitDownloadedSong(download, songs) {
     (download.youtubeID && song.youtubeID === download.youtubeID));
   const duplicateInfo = duplicate?.uri ? await FileSystem.getInfoAsync(duplicate.uri) : null;
   if (duplicateInfo?.exists && !duplicateInfo.isDirectory && duplicateInfo.size > 0) {
+    await discardArtwork(download.stagedArtwork);
     await FileSystem.deleteAsync(download.uri, { idempotent: true });
     return { songs, song: duplicate, duplicate: true };
   }
@@ -585,17 +586,19 @@ export async function commitDownloadedSong(download, songs) {
   }
   let importedArtwork = null;
   if (!song.artworkUri && !song.customArtworkPath) {
-    importedArtwork = await downloadSongArtwork(download.artworkCandidates, id);
+    importedArtwork = download.stagedArtwork === undefined
+      ? await downloadSongArtwork(download.artworkCandidates, id)
+      : await installArtwork(download.stagedArtwork, id);
     if (importedArtwork) {
       song.artworkPath = importedArtwork.path;
       song.artworkUri = resolveLocalPath(importedArtwork.path);
       song.artworkSource = importedArtwork.source;
     }
-  }
+  } else await discardArtwork(download.stagedArtwork);
   const merged = [...songs.filter(item => item.id !== duplicate?.id), song].sort((a, b) => a.title.localeCompare(b.title, 'fr', { sensitivity: 'base' }));
   try {
     await FileSystem.moveAsync({ from: download.uri, to: uri });
-    await saveLibrary(merged);
+    await saveLibrary(merged, [song]);
   } catch (error) {
     if (importedArtwork) await FileSystem.deleteAsync(resolveLocalPath(importedArtwork.path), { idempotent: true }).catch(() => {});
     await FileSystem.deleteAsync(uri, { idempotent: true });
@@ -627,24 +630,66 @@ export async function repairStoredSong(song, currentSongsOrGetter) {
   return { changed: true, songs, song: updated };
 }
 
-// Artwork is optional: an unavailable image must never fail an audio import.
+// A cover is disposable until the matching audio is accepted. An interrupted
+// download leaves at most a named .tmp that cleanupStartup already recognises.
+export async function withImportArtwork(candidates, signal, download) {
+  if (!candidates?.length) return download();
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  signal.addEventListener('abort', stop);
+  if (signal.aborted) stop();
+  const artwork = stageArtwork(candidates, controller.signal).catch(() => null);
+  try {
+    const audio = await download();
+    return {...audio, stagedArtwork:await artwork};
+  } catch (error) {
+    stop();
+    await discardArtwork(await artwork);
+    throw error;
+  } finally { signal.removeEventListener('abort', stop); }
+}
+
+export async function discardArtwork(staged) {
+  if (staged?.temporary) await FileSystem.deleteAsync(staged.temporary, {idempotent:true}).catch(() => {});
+}
+
+async function installArtwork(staged, id) {
+  if (!staged) return null;
+  const path = `Artwork/${String(id).replace(/[^a-zA-Z0-9_-]/g,'_')}-online.${staged.extension}`;
+  try {
+    await FileSystem.moveAsync({from:staged.temporary, to:resolveLocalPath(path)});
+    return {path, source:staged.source};
+  } catch {
+    await discardArtwork(staged);
+    return null;
+  }
+}
+
 export async function downloadSongArtwork(candidates, id) {
+  if (!candidates?.length) return null;
+  return installArtwork(await stageArtwork(candidates).catch(() => null), id);
+}
+
+async function stageArtwork(candidates, signal) {
+  await ensureDirectories([ARTWORK_DIR]);
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2,12)}`;
+  const temporary = resolveLocalPath(`Artwork/${token}-online.tmp`);
   const domains = {spotify: ['scdn.co'], soundcloud: ['sndcdn.com'], youtube: ['ytimg.com']};
   for (const candidate of (Array.isArray(candidates) ? candidates : []).slice(0, 3)) {
+    if (signal?.aborted) return null;
     let url;
     try {
       url = new URL(candidate.url);
       if (url.protocol !== 'https:' || url.username || url.password || url.port ||
           !domains[candidate.source]?.some(d => url.hostname === d || url.hostname.endsWith('.' + d))) continue;
     } catch { continue; }
-    const base = `Artwork/${String(id).replace(/[^a-zA-Z0-9_-]/g,'_')}-online`;
-    const temporary = resolveLocalPath(base + '.tmp');
-    let task, timer, cancelled = false;
+    let task, timer, cancelled = false, staged = false;
+    const cancel = () => { cancelled = true; task?.cancelAsync().catch(() => {}); };
     try {
-      const cancel = () => { cancelled = true; task?.cancelAsync().catch(() => {}); };
       task = FileSystem.createDownloadResumable(url.href, temporary, {}, progress => {
         if (progress.totalBytesWritten > 8_000_000 || progress.totalBytesExpectedToWrite > 8_000_000) cancel();
       });
+      signal?.addEventListener('abort', cancel);
       timer = setTimeout(cancel, 12000);
       const result = await task.downloadAsync();
       clearTimeout(timer);
@@ -653,13 +698,13 @@ export async function downloadSongArtwork(candidates, id) {
       const extension = {'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[type];
       const info = await FileSystem.getInfoAsync(temporary);
       if (cancelled || result?.status !== 200 || !extension || !info.exists || !info.size || info.size > 8_000_000) throw new Error('Invalid artwork');
-      const path = base + '.' + extension;
-      await FileSystem.moveAsync({from: temporary, to: resolveLocalPath(path)});
-      return {path, source: candidate.source};
+      staged = true;
+      return {temporary, extension, source:candidate.source};
     } catch { /* Try the explicitly allowed fallback, then keep the placeholder. */ }
     finally {
       clearTimeout(timer);
-      await FileSystem.deleteAsync(temporary, {idempotent:true}).catch(() => {});
+      signal?.removeEventListener('abort', cancel);
+      if (!staged) await discardArtwork({temporary});
     }
   }
   return null;
@@ -667,13 +712,16 @@ export async function downloadSongArtwork(candidates, id) {
 
 // Only tracked originals of successfully normalized songs are eligible.
 // Keep the metadata pointer as a recovery exclusion, even after deletion.
-export async function cleanupNormalizedOriginals(songs) {
+export async function cleanupNormalizedOriginals(songs, candidates = songs) {
+  // During an import, only the new file needs an I/O check. Keep the whole
+  // active set as a guard, and retry any old cleanup on library startup.
+  if (!candidates.some(s => s.audioRepairVersion === 1 && s.originalAudioPath)) return;
   const safePath = value => {
     const path = relativeLocalPath(value);
     return typeof path === 'string' && /^Music\/[a-zA-Z0-9_-]+\.(mp3|m4a)$/i.test(path) ? path : null;
   };
   const active = new Set(songs.flatMap(song => [safePath(song.audioPath), safePath(song.uri), safePath(song.fileName ? `Music/${song.fileName}` : null)]).filter(Boolean));
-  for (const song of songs) {
+  for (const song of candidates) {
     if (song.audioRepairVersion !== 1 || !Number.isFinite(song.duration) || song.duration <= 0) continue;
     const original = safePath(song.originalAudioPath), corrected = safePath(song.audioPath);
     if (!original || !corrected || original === corrected || active.has(original)) continue;

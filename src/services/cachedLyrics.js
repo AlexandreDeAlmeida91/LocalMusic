@@ -1,36 +1,60 @@
 import {findOnlineLyrics as find, searchLyricsChoices as search, lyricIdentity, key} from './onlineLyrics';
-import {CACHE_DIR, beginCacheWork} from './cacheStorage';
+import {CACHE_DIR, beginCacheWork, cacheRevision} from './cacheStorage';
 import {ensureDirectories, readJsonWithBackup, writeJsonAtomic} from './storage';
 import {serialQueue} from './workQueue';
 const serial = serialQueue();
 const path = `${CACHE_DIR}lyrics.json`;
-let lastRequest = 0;
+let entries, revision;
+const inFlight = new Map();
+
+function check(signal) {
+  if (signal?.aborted) throw new Error('Recherche annulée');
+}
+
+// Only the index is exclusive. A slow site must not hold the file lock or
+// prevent another song from using the cache. Always merge into the latest index.
 async function cached(id, signal, force, work) {
-  return serial(async () => {
-    if (signal?.aborted) throw new Error('Recherche annulée');
-    const finish = beginCacheWork();
-    try {
-      const stored = await readJsonWithBackup(path, []);
-      const entries = Array.isArray(stored) ? stored : [];
-      const hit = entries.find(e => e.id === id && e.expires > Date.now());
-      if (hit && !force) return hit.value;
-      // Serialize requests so two import workers do not trigger the rate limiter.
-      const delay = Math.max(0, 550 - (Date.now() - lastRequest));
-      if (delay) await new Promise(resolve => setTimeout(resolve,delay));
-      if (signal?.aborted) throw new Error('Recherche annulée');
-      lastRequest = Date.now();
+  check(signal);
+  const finish = beginCacheWork();
+  try {
+    const hit = await serial(async () => {
+      if (!entries || revision !== cacheRevision) {
+        const stored = await readJsonWithBackup(path, []);
+        entries = Array.isArray(stored) ? stored : [];
+        revision = cacheRevision;
+      }
+      return entries.find(e => e?.id === id && e.expires > Date.now());
+    });
+    check(signal);
+    if (hit && !force) return hit.value;
+    // Reuse a concurrent lookup, but retry if its own caller cancelled it.
+    const other = inFlight.get(id);
+    if (other && !force) {
+      const value = await other.catch(() => null);
+      check(signal);
+      if (value) return value;
+    }
+    const lookup = (async () => {
       const value = await work();
-      if (signal?.aborted) throw new Error('Recherche annulée');
+      check(signal);
       const successful = Array.isArray(value) ? value.length > 0 : !!value.text;
-      // Cache genuine misses, never cancellation or service failures.
-      if (Array.isArray(value) || successful || /introuvable|Instrumental/.test(value.status || '')) {
-        const expires = Date.now() + (successful ? 30 : 1) * 86400000;
-        await ensureDirectories([CACHE_DIR]);
-        await writeJsonAtomic(path,[{id,value,expires},...entries.filter(e=>e.id!==id && e.expires>Date.now())].slice(0,60)).catch(()=>{});
+      if (!value.retryable && (Array.isArray(value) || successful || /introuvable|Instrumental/.test(value.status || ''))) {
+        await serial(async () => {
+          check(signal);
+          const expires = Date.now() + (successful ? 30 : 1) * 86400000;
+          entries = [{id,value,expires},...entries.filter(e=>e && e.id!==id && e.expires>Date.now())].slice(0,60);
+          try {
+            await ensureDirectories([CACHE_DIR]);
+            await writeJsonAtomic(path, entries);
+          } catch { /* An optional cache write must not discard a valid result. */ }
+        });
       }
       return value;
-    } finally { finish(); }
-  });
+    })();
+    inFlight.set(id, lookup);
+    try { return await lookup; }
+    finally { if (inFlight.get(id) === lookup) inFlight.delete(id); }
+  } finally { finish(); }
 }
 export function findOnlineLyrics(metadata, signal, force=false) {
   const q=lyricIdentity(metadata);

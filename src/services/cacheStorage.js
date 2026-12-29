@@ -5,6 +5,7 @@ export const CACHE_DIR = `${FS.cacheDirectory}PeakCache/`;
 export const IMPORT_CACHE = `${FS.cacheDirectory}PeakImports/`;
 let active = 0;
 let cleaning = false;
+export let cacheRevision = 0;
 export function beginCacheWork() {
   if (cleaning) throw new Error('Une sauvegarde, restauration ou un nettoyage est en cours.');
   active++;
@@ -38,6 +39,7 @@ export async function clearAppCache() {
   try {
     await requireOptionalNativeModule('PeakImport')?.clearBackgroundDownloads?.();
     await FS.deleteAsync(CACHE_DIR, {idempotent:true});
+    cacheRevision++;
     await FS.deleteAsync(IMPORT_CACHE, {idempotent:true});
   } finally { cleaning = false; }
 }

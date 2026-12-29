@@ -3,12 +3,13 @@ import usePreference from '../hooks/usePreference';
 import {serialQueue, runWorkers, pendingImportRows} from '../services/workQueue';
 import {readImportJournal, writeImportJournal} from '../services/importJournal';
 import {beginCacheWork, cleanupStartup} from '../services/cacheStorage';
-import { findOnlineLyrics } from '../services/cachedLyrics';
+import {createImportLyrics} from '../services/importLyrics';
 import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, AppState, Modal, Pressable, SafeAreaView, FlatList, StyleSheet, Text, TextInput, View, Switch } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { beginBackgroundImport, updateBackgroundImport, endBackgroundImport, subscribeBackgroundImport, youtubeFallback, expandImportLinks, assertImportEngine, prepareMusicLink, downloadPrepared, cancelNativeImport, subscribeImportProgress } from '../services/linkImport';
-import { readableImportError } from '../services/linkParsing';
+import {importArtworkCandidates, readableImportError} from '../services/linkParsing';
+import {withImportArtwork, discardArtwork} from '../services/library';
 
 export default function LinkImportModal({ visible, available=true, onClose, onImported, onFindExisting, onLyrics }) {
   const [allowYoutubeThumbnail, setAllowYoutubeThumbnail] = usePreference('allowYoutubeThumbnail', false);
@@ -94,13 +95,22 @@ export default function LinkImportModal({ visible, available=true, onClose, onIm
     const journal = saved ? JSON.parse(JSON.stringify(saved)) : {rows:links.map(url=>({url,status:'En attente'})), expanded:false, input};
     setInput(journal.input || links.join(' ; '));
     const persist = () => writeImportJournal(journal);
-    const update = async (i, patch) => {
+    let lastDone = -1;
+    const update = async (i, patch, checkpoint = true) => {
       journal.rows[i] = {...journal.rows[i],...patch};
       setRows([...journal.rows]);
+      if (!checkpoint) return;
       await persist();
-      const done=journal.rows.filter(r=>!pendingImportRows([r]).length || r.status==='Échec').length;
+      const done=journal.rows.length-pendingImportRows(journal.rows).filter(r=>r.status!=='Échec').length;
+      if (done === lastDone) return;
+      lastDone = done;
       await updateBackgroundImport(done,journal.rows.length).catch(()=>{});
     };
+    const lyrics = createImportLyrics({
+      signal:controller.signal, gate:current.gate, commit, update,
+      attach:(id,result)=>attach.current(id,result),
+      onError:e=>setError('Paroles à reprendre : '+readableImportError(e))
+    });
     const select = prepared => choices(async () => {
       if(controller.signal.aborted)return null;
       setPhase('Choix YouTube nécessaire · reviens dans Peak Music');
@@ -110,12 +120,22 @@ export default function LinkImportModal({ visible, available=true, onClose, onIm
       choose.current=null;setChoice(null);
       return selected;
     });
+    let skippedCount=0;
     const skipExisting = async (i,candidate) => {
       const song=await lookup.current(candidate);
       if(!song)return false;
-      await update(i,{title:song.title,status:'Déjà présent — ignoré',detail:''});
+      // Skips can be rechecked safely. Batch them when replaying a large list.
+      await update(i,{title:song.title,status:'Déjà présent — ignoré',detail:''},++skippedCount%16===0);
       return true;
     };
+    const download = (prepared, jobID) => withImportArtwork(
+      importArtworkCandidates(prepared,allowYoutubeThumbnail), controller.signal,
+      async () => {
+        current.jobs.add(jobID);
+        try { return await downloadPrepared(prepared,jobID,{allowYoutubeThumbnail}); }
+        finally { current.jobs.delete(jobID); }
+      }
+    );
     try {
       await persist();
       const mode=await beginBackgroundImport();
@@ -130,48 +150,54 @@ export default function LinkImportModal({ visible, available=true, onClose, onIm
       }
       setRows([...journal.rows]);
       const pending = journal.rows.map((row,i)=>({row,i})).filter(({row})=>onlyFailed ? row.status==='Échec' : pendingImportRows([row]).length);
-      await runWorkers(pending, parallel ? 2 : 1, async ({row,i}) => {
+      const audio = pending.filter(({row})=>!row.lyricsSongId);
+      for (const {row,i} of pending) {
+        if (!row.lyricsSongId || controller.signal.aborted) continue;
+        const song=await lookup.current({url:row.url,videoID:row.videoID});
+        if (song?.id !== row.lyricsSongId || song.lyricsPath || song.lyricsUri) {
+          await update(i,{lyricsSongId:null,detail:song?.id===row.lyricsSongId?'Paroles déjà présentes':'Morceau indisponible'});
+          continue;
+        }
+        lyrics.finish(i,song.id,lyrics.start({title:song.title,artist:song.artist}));
+      }
+      await runWorkers(audio, parallel ? 2 : 1, async ({row,i}) => {
         let jobID=row.jobID || `${Date.now()}-${i}-${Math.random().toString(36).slice(2)}`;
         let downloaded;
         let lyricsTask;
-        const lyricsController=new AbortController();
-        const stop=()=>lyricsController.abort();
-        controller.signal.addEventListener('abort',stop);
         try {
           await current.gate.wait(controller.signal);
-          await update(i,{jobID,status:'Recherche…',detail:''});
+          // Persist the job ID with the selected source just before transfer.
+          await update(i,{jobID,status:'Recherche…',detail:''},false);
           if(await skipExisting(i,{url:row.url,videoID:row.videoID}))return;
           let prepared=await prepareMusicLink(row.url,controller.signal,setPhase);
           if(controller.signal.aborted)throw Error('Annulé');
-          if(await skipExisting(i,prepared))return;
           // Keep only a stable video ID, never a temporary signed download URL.
           if(row.videoID)prepared.videoID=row.videoID;
           if(prepared.candidates?.length && !prepared.videoID) {
+            if(await skipExisting(i,prepared))return;
             prepared.videoID=await select(prepared);
             if(!prepared.videoID){await update(i,{status:controller.signal.aborted?'En pause':'Ignoré'});return;}
           }
           if(controller.signal.aborted)throw Error('Annulé');
           if(await skipExisting(i,prepared))return;
           await update(i,{videoID:prepared.videoID || null,title:prepared.metadata?.title,status:'Téléchargement…',detail:'Paroles : recherche en parallèle…'});
-          lyricsTask=findOnlineLyrics(prepared.metadata,lyricsController.signal).catch(()=>({status:'Paroles indisponibles'}));
+          if (prepared.metadata) lyricsTask=lyrics.start(prepared.metadata);
           await current.gate.wait(controller.signal);
-          current.jobs.add(jobID);
           try {
-            downloaded=await downloadPrepared(prepared,jobID,{allowYoutubeThumbnail});
+            downloaded=await download(prepared,jobID);
           } catch(e) {
             if(controller.signal.aborted)throw e;
-            current.jobs.delete(jobID);
             await current.gate.wait(controller.signal);
             prepared=await youtubeFallback(prepared,controller.signal,setPhase);
             if(!prepared.videoID)prepared.videoID=await select(prepared);
             if(!prepared.videoID){await update(i,{status:controller.signal.aborted?'En pause':'Ignoré'});return;}
             if(controller.signal.aborted)throw Error('Annulé');
             if(await skipExisting(i,prepared))return;
-            await update(i,{videoID:prepared.videoID});
-            jobID+='-youtube';await update(i,{jobID});current.jobs.add(jobID);
-            downloaded=await downloadPrepared(prepared,jobID,{allowYoutubeThumbnail});
+            jobID+='-youtube';
+            await update(i,{jobID,videoID:prepared.videoID});
+            await current.gate.wait(controller.signal);
+            downloaded=await download(prepared,jobID);
           }
-          current.jobs.delete(jobID);
           if(controller.signal.aborted)throw Error('Annulé');
           // One normalization + durable library write at a time, including lyrics.
           await current.gate.wait(controller.signal);
@@ -181,13 +207,15 @@ export default function LinkImportModal({ visible, available=true, onClose, onIm
             downloaded=null;
             return result;
           });
-          await update(i,{title:result.song.title,status:result.duplicate?'Déjà dans la bibliothèque':'Ajouté ✓',detail:''});
-          if(!result.duplicate && lyricsTask) {
-            const lyrics=await lyricsTask;
-            if(!controller.signal.aborted) {
-              const detail=await commit(()=>attach.current(result.song.id,lyrics));
-              await update(i,{detail});
-            }
+          const needsLyrics=!result.duplicate && !result.song.lyricsUri && !result.song.lyricsPath;
+          await update(i,{
+            title:result.song.title, status:result.duplicate?'Déjà dans la bibliothèque':'Ajouté ✓',
+            lyricsSongId:needsLyrics ? result.song.id : null,
+            detail:needsLyrics?'Paroles en cours…':''
+          });
+          if(needsLyrics && !controller.signal.aborted) {
+            lyrics.finish(i,result.song.id,lyricsTask || lyrics.start({title:result.song.title,artist:result.song.artist}));
+            lyricsTask=null;
           }
         } catch(e) {
           // An optional lyric/journal error must not relabel an already committed song.
@@ -195,13 +223,18 @@ export default function LinkImportModal({ visible, available=true, onClose, onIm
             await update(i,{status:controller.signal.aborted?'En pause':'Échec',detail:controller.signal.aborted?'':readableImportError(e)});
           }
         } finally {
-          current.jobs.delete(jobID);
-          lyricsController.abort();controller.signal.removeEventListener('abort',stop);
+          lyricsTask?.cancel();
+          if (downloaded?.stagedArtwork) await discardArtwork(downloaded.stagedArtwork);
           if(downloaded?.uri)await FileSystem.deleteAsync(downloaded.uri,{idempotent:true}).catch(()=>{});
         }
       },controller.signal);
     } catch(e) { setError(readableImportError(e)); }
     finally {
+      if (!controller.signal.aborted && journal.rows.some(row=>row.lyricsSongId)) {
+        setFraction(null);
+        setPhase('Fin de la recherche des paroles…');
+      }
+      await lyrics.drain();
       try {await persist();} catch(e) {setError('Impossible de mémoriser la file : '+readableImportError(e));}
       setResume(pendingImportRows(journal.rows).length ? journal : null);
       await endBackgroundImport(!controller.signal.aborted && !pendingImportRows(journal.rows).length).catch(()=>{});
@@ -218,6 +251,7 @@ export default function LinkImportModal({ visible, available=true, onClose, onIm
     if (failed.length) return start(resume,true);
   };
 
+  const remainingLyrics = (busy ? rows : resume?.rows || []).filter(row=>row.lyricsSongId).length;
   return <Modal visible={visible} animationType="slide" onRequestClose={() => busy ? cancel() : onClose()}>
     <SafeAreaView style={styles.page}>
       <View style={styles.header}>
@@ -234,13 +268,15 @@ export default function LinkImportModal({ visible, available=true, onClose, onIm
         <TextInput value={input} onChangeText={setInput} editable={!busy} multiline autoCapitalize="none" autoCorrect={false}
           keyboardType="url" placeholder="https://… ; https://…" placeholderTextColor="#8e88a9" style={styles.input}
           accessibilityLabel="Liens des morceaux" />
-        <Text style={styles.small}>Spotify et les morceaux SoundCloud incompatibles sont recherchés sur YouTube. Une correspondance claire est sélectionnée automatiquement. L’audio est conservé en M4A ou MP3 sur cet iPhone. Les paroles sont recherchées en parallèle et associées au morceau lorsqu’une correspondance est trouvée.</Text>
+        <Text style={styles.small}>Les morceaux sont enregistrés en M4A ou MP3 sur cet iPhone. Pour Spotify et les titres SoundCloud incompatibles, une version YouTube est proposée ou choisie si elle correspond clairement.</Text>
+        <Text style={styles.small}>Les paroles se chargent en parallèle, sans attendre pour passer au titre suivant. Après une pause, la recherche reprend pour les morceaux déjà ajoutés.</Text>
         <Text style={styles.small}>La pochette Spotify ou SoundCloud est récupérée lorsqu’elle est disponible, même si l’audio vient de YouTube.</Text>
         <View style={{flexDirection:'row',alignItems:'center',gap:12}}>
           <Text style={[styles.hint,{flex:1}]}>Utiliser la miniature YouTube si aucune pochette n’est disponible</Text>
           <Switch value={allowYoutubeThumbnail} onValueChange={setAllowYoutubeThumbnail} disabled={busy} accessibilityLabel="Utiliser les miniatures YouTube en remplacement" />
         </View>
-        <View style={{flexDirection:'row',alignItems:'center',gap:12}}><Text style={[styles.hint,{flex:1}]}>Deux téléchargements simultanés</Text><Switch value={parallel} onValueChange={setParallel} disabled={busy}/></View>
+        <View style={{flexDirection:'row',alignItems:'center',gap:12}}><Text style={[styles.hint,{flex:1}]}>Deux téléchargements simultanés</Text><Switch value={parallel} onValueChange={setParallel} disabled={busy} accessibilityLabel="Deux téléchargements simultanés"/></View>
+        {remainingLyrics>0 && <Text style={styles.small}>{busy?'Paroles en attente':'Paroles à reprendre sans retélécharger le son'} : {remainingLyrics}</Text>}
         {!busy && resume?.rows.some(row=>row.status==='Échec') && <Pressable onPress={retryFailed} style={styles.primary}><Text style={styles.primaryText}>Réessayer uniquement les échecs ({resume.rows.filter(row=>row.status==='Échec').length})</Text></Pressable>}
         {!busy && resume && <View style={styles.card}><Text style={styles.hint}>{pendingImportRows(resume.rows).length} morceau(x) à reprendre. Les morceaux terminés sont conservés.</Text><Pressable onPress={()=>start(resume)} style={styles.button}><Text style={styles.link}>Reprendre l’import précédent</Text></Pressable><Pressable onPress={async()=>{try{await writeImportJournal({rows:[],expanded:true});setResume(null);}catch(e){setError(e.message);}}} style={styles.button}><Text style={styles.link}>Oublier la file précédente</Text></Pressable></View>}
         {!!backgroundMode && <Text style={styles.small}>{backgroundMode}</Text>}

@@ -481,6 +481,46 @@ test('missing artwork never fails audio import', async () => {
  assert.equal(m.files.get(result.song.uri),'audio bytes');
 });
 
+test('a cover loads during the audio transfer and is discarded on failure, duplicate or rollback', async () => {
+  const candidates=[{url:'https://i.scdn.co/image/a',source:'spotify'}];
+  for (const mode of ['success','failed','duplicate','rollback']) {
+    const m=libraryMock({artwork:true,failSave:mode==='rollback'});
+    const temporary=()=>[...m.files.keys()].find(path=>path.endsWith('-online.tmp'));
+    let overlapped=false;
+    const task=m.library.withImportArtwork(candidates,new AbortController().signal,async()=>{
+      await new Promise(resolve=>setImmediate(resolve));
+      overlapped=!!temporary();
+      if(mode==='failed') throw Error('audio offline');
+      return download;
+    });
+    if(mode==='failed') await assert.rejects(task,/audio offline/);
+    else {
+      const previous={id:'old',sourceKey:download.sourceKey,uri:'existing.m4a',title:'old'};
+      if(mode==='duplicate')m.files.set(previous.uri,'original');
+      const save=m.library.commitDownloadedSong(await task,mode==='duplicate'?[previous]:[]);
+      if(mode==='rollback')await assert.rejects(save,/Disk full/);
+      else if(mode==='success')assert.equal(m.files.get((await save).song.artworkUri),'image bytes');
+      else assert.equal((await save).duplicate,true);
+    }
+    assert.equal(overlapped,true);
+    assert.equal(temporary(),undefined);
+    if(mode!=='success')assert.equal([...m.files.keys()].some(uri=>uri.includes('Artwork/')),false);
+  }
+});
+
+test('import saves check only the newly corrected file, even with an older library',async()=>{
+  const m=libraryMock({repair:true}),base='file:///documents/LocalMusic/';
+  const old={id:'previous',title:'Earlier',duration:60,audioRepairVersion:1,
+    audioPath:'Music/previous-normalized.m4a',originalAudioPath:'Music/previous.m4a'};
+  m.files.set(base+old.audioPath,'corrected');m.files.set(base+old.originalAudioPath,'old');
+  const {song,songs}=await m.library.commitDownloadedSong(download,[old]);
+  assert.equal(m.files.has(base+song.originalAudioPath),false);
+  assert.equal(m.files.get(base+old.originalAudioPath),'old');
+  await m.library.cleanupNormalizedOriginals(songs);
+  assert.equal(m.files.has(base+old.originalAudioPath),false);
+  assert.equal(m.files.get(base+old.audioPath),'corrected');
+});
+
 test('cleanup preserves missing/empty replacements, active originals and untracked files', async()=>{
  const m=libraryMock();
  const base='file:///documents/LocalMusic/';

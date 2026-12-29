@@ -46,3 +46,15 @@ test('synced choices retain timing and the exact displayed lyric lines',async()=
  const r=await p.searchLyricsChoices('Song','Singer');
  assert.deepEqual(r[0].timing.times,[1.5,7.25]);assert.equal(r[0].text,r[0].timing.text);
 });
+test('a provider cooldown does not poison the cache or prevent a different provider from responding',async()=>{
+ let primary=0,secondary=0;
+ const p=load(async url=>{
+   if(url.includes('lrclib')){primary++;return {ok:false,status:429,headers:{get:()=> '120'}};}
+   secondary++;return response('<html></html>');
+ });
+ for (const title of ['First','Next']) {
+   const result=await p.findOnlineLyrics({title,artist:'Fixture'});
+   assert.equal(result.retryable,true);
+ }
+ assert.equal(primary,1);assert.equal(secondary,2);
+});

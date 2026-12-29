@@ -338,7 +338,7 @@ export function MusicProvider({ children }) {
       const previous = songsRef.current;
       songsRef.current = updated;
       setSongs(updated);
-      try { await saveLibrary(updated); }
+      try { await saveLibrary(updated, []); }
       catch (e) {
         if (songsRef.current === updated) { songsRef.current = previous; setSongs(previous); }
         throw e;

@@ -69,6 +69,34 @@ test('lyrics misses persist, manual refresh bypasses cache, cancelled and failed
 });
 
 const gateModule=load('backgroundGate');
+test('slow lyrics do not block another title; duplicate and out-of-order lookups share a consistent cache',async()=>{
+  const storage=storageMock(), calls=[];
+  let release;
+  const slow=new Promise(resolve=>{release=resolve;});
+  const cache={CACHE_DIR:'cache/',cacheRevision:0,beginCacheWork:()=>()=>{}};
+  const mocks={'./storage':storage,'./workQueue':queue,'./cacheStorage':cache,
+    './onlineLyrics':{lyricIdentity:v=>v,key:v=>v,findOnlineLyrics:async({title})=>{
+      calls.push(title);
+      if(title==='a') await slow;
+      return {text:title};
+    }}};
+  const service=load('cachedLyrics',mocks);
+  const q=title=>({title,artist:'test'});
+  const a=service.findOnlineLyrics(q('a')), same=service.findOnlineLyrics(q('a'));
+  const b=service.findOnlineLyrics(q('b'));
+  try {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls,['a','b']);
+    assert.equal((await b).text,'b');
+  } finally {release();}
+  assert.deepEqual(await Promise.all([a,same]),[{text:'a'},{text:'a'}]);
+  const fresh=load('cachedLyrics',mocks);
+  for(const title of ['a','b']) assert.equal((await fresh.findOnlineLyrics(q(title))).text,title);
+  assert.equal(calls.length,2);
+  storage.files.clear(); cache.cacheRevision++;
+  await service.findOnlineLyrics(q('b'));
+  assert.equal(calls.length,3);
+});
 test('locked screen waits without runtime, continued grant releases processing but not UI choices',async()=>{
  const gate=gateModule.createBackgroundGate('background');let processing=false,choice=false;
  const c=new AbortController();

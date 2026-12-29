@@ -19,11 +19,30 @@ export function validatedText(text) {
   text = String(text || '').trim();
   return text.length >= 20 && text.length <= 60000 && !cjk.test(text) ? text : null;
 }
-let lrclibNext = 0;
+// Space starts per service, not entire searches. A second request can be in
+// flight while the first one is slow, without skipping the throttle.
+const services = new Map();
+function wait(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const stop = () => { clearTimeout(timer); reject(new Error('Annulé')); };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', stop);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', stop, {once:true});
+  });
+}
 async function request(url, signal) {
-  const lrclib = url.startsWith('https://lrclib.net/');
-  if (lrclib && Date.now() < lrclibNext) throw new Error('Service temporairement limité');
-  if (lrclib) lrclibNext = Date.now() + 500;
+  const host = new URL(url).hostname.replace(/^www\./, '');
+  if (!services.has(host)) services.set(host, {next:0, limitedUntil:0});
+  const service = services.get(host);
+  while (true) {
+    if (signal?.aborted) throw new Error('Annulé');
+    const now = Date.now();
+    if (now < service.limitedUntil) throw new Error('Service temporairement limité');
+    if (now >= service.next) { service.next = now + 550; break; }
+    await wait(service.next - now, signal);
+  }
   const controller = new AbortController();
   const stop = () => controller.abort();
   if (signal?.aborted) throw new Error('Annulé');
@@ -31,9 +50,10 @@ async function request(url, signal) {
   const timer = setTimeout(stop, 10000);
   try {
     const r = await fetch(url,{signal:controller.signal,headers:{Accept:'application/json,text/html', 'User-Agent':'PeakMusic/1.8.0'}});
-    if (lrclib && (r.status === 429 || r.status === 503)) {
+    if (r.status === 429 || r.status === 503) {
       const retry = r.headers?.get?.('Retry-After');
-      lrclibNext = Date.now() + (Number(retry) > 0 ? Number(retry)*1000 : Math.max(60000, Date.parse(retry)-Date.now() || 0));
+      const until = Number(retry) > 0 ? Date.now() + Number(retry)*1000 : Math.max(Date.now()+60000, Date.parse(retry) || 0);
+      service.limitedUntil = Math.max(service.limitedUntil, until);
     }
     if (!r.ok) throw new Error(`Service indisponible (${r.status})`);
     const body = await r.text();
@@ -44,22 +64,20 @@ async function request(url, signal) {
 export async function findOnlineLyrics(metadata, signal) {
   const q = lyricIdentity(metadata);
   if (!q.title || !q.artist) return {status:'Titre ou artiste à préciser'};
-  let responded = false, japanese = cjk.test(q.title);
+  let incomplete = false, japanese = cjk.test(q.title);
   try {
     const data = JSON.parse(await request(`https://lrclib.net/api/search?track_name=${encodeURIComponent(q.title)}&artist_name=${encodeURIComponent(q.artist)}`,signal));
     if (!Array.isArray(data)) throw new Error('Réponse invalide');
-    responded = true;
     const exact = data.filter(r => exactRecord(r,q));
     const choices = exact.map(r => ({r,text:String(r.plainLyrics || r.syncedLyrics || '').replace(/^\s*(?:\[\d+:\d+(?:[.:]\d+)?\])+\s?/gm,'').trim()}));
     japanese ||= choices.some(c => cjk.test(c.text));
     const valid = choices.filter(c => validatedText(c.text));
     if (valid.length && new Set(valid.map(c=>c.text)).size === 1) { const parsed=parseLrc(valid[0].r.syncedLyrics); const timing=parsed && validatedText(parsed.text) ? parsed : null; return {text:timing?.text || valid[0].text,timing,source:'LRCLIB',sourceUrl:`https://lrclib.net/api/get/${valid[0].r.id}`,status:'Paroles disponibles'}; }
     if (exact.length && exact.every(r=>r.instrumental === true)) return {status:'Instrumental'};
-  } catch { if (signal?.aborted) return {status:'Recherche interrompue'}; }
+  } catch { if (signal?.aborted) return {status:'Recherche interrompue'}; incomplete = true; }
   // AnimeSongLyrics supplies romanized Japanese text, only with exact artist + title.
   try {
     const html = await request(`https://www.animesonglyrics.com/results?q=${encodeURIComponent(q.artist+' '+q.title)}`,signal);
-    responded = true;
     const links = [...html.matchAll(/<a\b[^>]*href=["'](https:\/\/(?:www\.)?animesonglyrics\.com\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)];
     for (const [,url,body] of links.filter(([, ,b]) => { const h = ' '+key(plain(b))+' '; return h.includes(' '+key(q.title)+' ') && h.includes(' '+key(q.artist)+' '); }).slice(0,2)) {
       const u = new URL(decode(url));
@@ -70,8 +88,9 @@ export async function findOnlineLyrics(metadata, signal) {
       const text = [...page.matchAll(/<div\b[^>]*class=["'][^"']*\bromaji-single-line\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi)].map(m=>plain(m[1])).filter(l=>!/^\[thanks for visiting/i.test(l)).join('\n');
       if (validatedText(text)) return {text,source:'AnimeSongLyrics · rōmaji',sourceUrl:u.href,status:'Paroles disponibles · rōmaji'};
     }
-  } catch { if (signal?.aborted) return {status:'Recherche interrompue'}; }
-  return {status:responded ? (japanese ? 'Rōmaji introuvable' : 'Paroles introuvables') : 'Services de paroles indisponibles'};
+  } catch { if (signal?.aborted) return {status:'Recherche interrompue'}; incomplete = true; }
+  if (incomplete) return {status:'Recherche de paroles incomplète · réessaie plus tard', retryable:true};
+  return {status:japanese ? 'Rōmaji introuvable' : 'Paroles introuvables'};
 }
 
 // Manual search deliberately includes approximate matches; the user previews and chooses.
@@ -98,6 +117,8 @@ export async function searchLyricsChoices(title, artist, signal) {
   if (!results.length) {
     // Same strict romaji fallback as automatic import, but user still confirms it.
     const roman = await findOnlineLyrics({title,artist},signal);
+    if (signal?.aborted) throw new Error('Recherche annulée');
+    if (roman.retryable) throw new Error(roman.status);
     if (roman.text) results.push({...roman,id:roman.sourceUrl,title,artist});
   }
   return results;

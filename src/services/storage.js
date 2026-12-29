@@ -105,7 +105,7 @@ export async function readJsonWithBackup(uri, fallbackValue) {
 export async function writeJsonAtomic(uri, value) {
   const tempUri = `${uri}.tmp`;
   const backupUri = `${uri}.bak`;
-  const serialized = JSON.stringify(value, null, 2);
+  const serialized = JSON.stringify(value);
 
   await FileSystem.deleteAsync(tempUri, { idempotent: true });
   await FileSystem.writeAsStringAsync(tempUri, serialized);
